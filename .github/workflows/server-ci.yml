@@ -1,0 +1,123 @@
+name: RVH Edu Central Backend CI
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "server/**"
+      - ".github/workflows/server-ci.yml"
+  pull_request:
+    paths:
+      - "server/**"
+      - ".github/workflows/server-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Typecheck, test, migrate and smoke-test RVH Central
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: rvh_edu_test
+          POSTGRES_USER: rvh_test
+          POSTGRES_PASSWORD: rvh_ci_test_password_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rvh_test -d rvh_edu_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgres://rvh_test:rvh_ci_test_password_only@localhost:5432/rvh_edu_test
+      ROOT_BOOTSTRAP_SECRET: rvh-ci-only-bootstrap-secret-32-characters-min
+      RESOURCE_STORAGE_DIR: ${{ github.workspace }}/.ci-resource-assets
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate backend CI workflow context safety
+        working-directory: .
+        run: python3 tools/check_server_ci_workflow_contexts.py
+      - name: Validate backend dependency compatibility
+        working-directory: .
+        run: python3 tools/check_server_dependency_versions.py
+      - name: Validate IP-first VPS deployment preflight
+        working-directory: .
+        run: python3 tools/check_server_ip_preflight.py
+      - name: Validate read-only VPS inventory tooling
+        working-directory: .
+        run: python3 tools/check_server_vps_inventory.py
+      - name: Validate backend TypeScript safety regressions
+        working-directory: .
+        run: python3 tools/check_server_typecheck_fixes.py
+      - name: Validate Root Admin platform analytics and audit authorization contract
+        working-directory: .
+        run: python3 tools/check_admin_platform_overview.py
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Run backend tests
+        run: npm test
+      - name: Build backend
+        run: npm run build
+      - name: Apply database migrations to clean PostgreSQL
+        run: npm run db:migrate
+      - name: Verify migrations are idempotent
+        run: npm run db:migrate
+      - name: Verify all migrations are recorded
+        run: |
+          node --input-type=module <<'NODE'
+          import pg from 'pg';
+          import { readdir } from 'node:fs/promises';
+          const db = new pg.Client({ connectionString: process.env.DATABASE_URL });
+          await db.connect();
+          try {
+            const [result, files] = await Promise.all([
+              db.query('SELECT version FROM schema_migrations ORDER BY version'),
+              readdir('migrations')
+            ]);
+            const expected = files.filter(file => file.endsWith('.sql')).sort();
+            const applied = result.rows.map(row => row.version);
+            console.log(`Applied ${applied.length} of ${expected.length} migrations.`);
+            if (JSON.stringify(applied) !== JSON.stringify(expected)) {
+              console.error({ expected, applied });
+              process.exitCode = 1;
+            }
+          } finally {
+            await db.end();
+          }
+          NODE
+      - name: Start API and verify live/readiness endpoints
+        run: |
+          mkdir -p "$RESOURCE_STORAGE_DIR"
+          npm start > "$RUNNER_TEMP/rvh-central-api.log" 2>&1 &
+          api_pid=$!
+          trap 'kill "$api_pid" 2>/dev/null || true' EXIT
+          ready=0
+          for attempt in $(seq 1 30); do
+            if curl --silent --fail http://127.0.0.1:8080/health/live >/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" -ne 1 ]; then
+            cat "$RUNNER_TEMP/rvh-central-api.log"
+            exit 1
+          fi
+          curl --silent --show-error --fail http://127.0.0.1:8080/health/ready
+          curl --silent --show-error --fail http://127.0.0.1:8080/api/v1

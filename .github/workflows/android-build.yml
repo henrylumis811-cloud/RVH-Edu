@@ -1,0 +1,160 @@
+name: RVH Edu Direct-Install Release APK
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release-apk:
+    name: Test and build signed release APK (direct install)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools"
+
+      - name: Install Android SDK components
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Configure persistent APK signing identity
+        env:
+          RVH_SIGNING_KEYSTORE_BASE64: ${{ secrets.RVH_SIGNING_KEYSTORE_BASE64 }}
+          RVH_SIGNING_STORE_PASSWORD: ${{ secrets.RVH_SIGNING_STORE_PASSWORD }}
+          RVH_SIGNING_KEY_ALIAS: ${{ secrets.RVH_SIGNING_KEY_ALIAS }}
+          RVH_SIGNING_KEY_PASSWORD: ${{ secrets.RVH_SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in RVH_SIGNING_KEYSTORE_BASE64 RVH_SIGNING_STORE_PASSWORD RVH_SIGNING_KEY_ALIAS RVH_SIGNING_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing GitHub Actions secret: $name. Configure the four RVH signing secrets before building an installable APK."
+              exit 1
+            fi
+          done
+          mkdir -p "$RUNNER_TEMP/rvh-signing"
+          echo "$RVH_SIGNING_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/rvh-signing/rvh-release.jks"
+          test -s "$RUNNER_TEMP/rvh-signing/rvh-release.jks"
+          echo "RVH_SIGNING_KEYSTORE_PATH=$RUNNER_TEMP/rvh-signing/rvh-release.jks" >> "$GITHUB_ENV"
+          echo "RVH_SIGNING_STORE_PASSWORD=$RVH_SIGNING_STORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "RVH_SIGNING_KEY_ALIAS=$RVH_SIGNING_KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "RVH_SIGNING_KEY_PASSWORD=$RVH_SIGNING_KEY_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Validate Gradle project configuration
+        run: gradle projects --no-daemon
+
+      - name: Check RVH Central deployment configuration
+        run: |
+          python3 tools/check_server_deployment_foundation.py
+          python3 tools/check_server_ip_deployment.py
+          python3 tools/check_server_vps_inventory.py
+
+      - name: Run backup and restore regression suite
+        run: python3 tools/run_backup_regression_suite.py
+
+      - name: Run Learning Library regression suite
+        run: |
+          set -euo pipefail
+          for check in tools/check_learning*.py; do
+            echo "Running $check"
+            python3 "$check"
+          done
+
+      - name: Check migration safety contracts
+        run: python3 tools/check_legacy_migration_safety.py
+
+      - name: Check professional bulk mark entry UI and safety contracts
+        run: |
+          python3 tools/check_admin_platform_overview.py
+          python3 tools/check_admin_school_registration.py
+          python3 tools/check_v193_pin_recovery_security.py
+          python3 tools/check_v195_support_contacts.py
+          python3 tools/check_recovery_admin_app.py
+          python3 tools/check_v192_report_positions_and_subject_analysis.py
+          python3 tools/check_v191_community_links.py
+          python3 tools/check_v189_bulk_marks_professional_ui.py
+          python3 tools/check_v188_bulk_mark_layout.py
+          python3 tools/check_ui_mark_entry_polish.py
+          python3 tools/check_bulk_marks_recovery.py
+          python3 tools/check_bulk_marks_unsaved_guard.py
+          python3 tools/check_v187_historical_analytics_and_error_routing.py
+
+      - name: Check offline attendance foundation and completion
+        run: |
+          python3 tools/check_attendance_foundation_v161.py
+          python3 tools/check_attendance_completion_v162.py
+
+      - name: Run Android unit tests
+        run: gradle testDebugUnitTest --no-daemon
+
+      - name: Build signed release APK
+        run: gradle assembleRelease --no-daemon
+
+      - name: Build signed recovery administrator APK
+        run: gradle :recovery-admin:assembleRelease --no-daemon
+
+      - name: Build signed platform administrator APK
+        run: gradle :admin-app:assembleRelease --no-daemon
+
+      - name: Verify and stage APKs
+        run: |
+          set -euo pipefail
+          APP_VERSION_NAME="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -1)"
+          APP_VERSION_CODE="$(sed -n 's/.*versionCode = \([0-9][0-9]*\).*/\1/p' app/build.gradle.kts | head -1)"
+          RECOVERY_VERSION="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' recovery-admin/build.gradle.kts | head -1)"
+          ADMIN_VERSION="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' admin-app/build.gradle.kts | head -1)"
+          test -n "$APP_VERSION_NAME"
+          test -n "$APP_VERSION_CODE"
+          test -n "$RECOVERY_VERSION"
+          test -n "$ADMIN_VERSION"
+
+          APK="$(find app/build/outputs/apk/release -name '*.apk' -type f -print -quit)"
+          test -n "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$APK"
+          mkdir -p release-artifacts
+          cp "$APK" "release-artifacts/RVHEdu-${APP_VERSION_NAME}-release.apk"
+
+          RECOVERY_APK="$(find recovery-admin/build/outputs/apk/release -name '*.apk' -type f -print -quit)"
+          test -n "$RECOVERY_APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$RECOVERY_APK"
+          cp "$RECOVERY_APK" "release-artifacts/RVHEdu-Recovery-Admin-${RECOVERY_VERSION}.apk"
+
+          PLATFORM_ADMIN_APK="$(find admin-app/build/outputs/apk/release -name '*.apk' -type f -print -quit)"
+          test -n "$PLATFORM_ADMIN_APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$PLATFORM_ADMIN_APK"
+          cp "$PLATFORM_ADMIN_APK" "release-artifacts/RVH-Admin-${ADMIN_VERSION}.apk"
+
+          {
+            echo "RVH Edu version: ${APP_VERSION_NAME}"
+            echo "RVH Edu version code: ${APP_VERSION_CODE}"
+            echo "Recovery Admin version: ${RECOVERY_VERSION}"
+            echo "Platform Admin version: ${ADMIN_VERSION}"
+          } > release-artifacts/BUILD_INFO.txt
+          sha256sum release-artifacts/*.apk | tee release-artifacts/SHA256SUMS.txt
+          echo "RVH Edu, Recovery Admin and RVH Admin signed direct-install APKs verified."
+
+      - name: Upload direct-install release APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: rvh-edu-platform-release-apks-${{ github.run_number }}
+          path: release-artifacts/*
+          if-no-files-found: error
+          retention-days: 30
